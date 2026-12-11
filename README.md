@@ -96,13 +96,34 @@ response = client.chat.completions.create(
 
 ## Running the System
 
-The system should be executable from the command line:
+The first local slice uses Python's standard library. It handles the INV-1001
+and INV-1002 text layouts and prints one JSON result per run.
 
 ```bash
-python main.py --invoice_path=data/invoices/invoice1.txt
+python main.py --invoice_path=data/invoices/invoice_1001.txt --db_path=inventory.db
+python main.py --invoice_path=data/invoices/invoice_1001.txt --db_path=inventory.db
+python main.py --invoice_path=data/invoices/invoice_1002.txt --db_path=inventory.db
+python -m unittest discover -s tests -v
 ```
 
-Output should include structured logs and results.
+The CLI seeds the SQLite database on first use. `--db_path` defaults to
+`inventory.db`. Reuse the same file to replay an invoice and retrieve its
+receipt. Inventory checks use the combined quantity per item without consuming
+stock. A valid invoice with sufficient stock is eligible for mock payment when
+its USD total is positive and at most $10,000. When both stock and amount fail
+their checks, the result includes both reasons. Vendor names identify receipts
+and due dates are checked for calendar validity.
+
+- `paid` includes a `receipt`, with the amount in cents. Resends with only
+  whitespace or line-ending differences return the same receipt.
+- `review` includes reason codes. Receipt lookup ignores vendor case,
+  punctuation, and repeated spaces, as well as leading zeros in the invoice
+  number. A changed invoice under a paid identity includes `original_receipt`
+  for reference.
+- `error` includes a JSON reason for a SQLite failure and exits with status 1.
+
+For databases created at the first checkpoint, replay the original file once
+to enable whitespace-tolerant replay for its saved receipt.
 
 ## Evaluation Criteria
 
