@@ -110,11 +110,20 @@ The CLI seeds the SQLite database on first use. `--db_path` defaults to
 `inventory.db`. Reuse the same file to replay an invoice and retrieve its
 receipt. Inventory checks use the combined quantity per item without consuming
 stock. A valid invoice with sufficient stock is eligible for mock payment when
-its USD total is positive and at most $10,000. The result reports `paid` or
-`review`, with reason codes and a receipt when one exists. The receipt amount
-is in cents. Receipt lookup uses the vendor and normalized invoice number.
-Byte-identical resends return the saved receipt, and changes under the same
-paid identity go to review with the original receipt.
+its USD total is positive and at most $10,000. When both stock and amount fail
+their checks, the result includes both reasons. Vendor names identify receipts
+and due dates are checked for calendar validity.
+
+- `paid` includes a `receipt`, with the amount in cents. Resends with only
+  whitespace or line-ending differences return the same receipt.
+- `review` includes reason codes. Receipt lookup ignores vendor case,
+  punctuation, and repeated spaces, as well as leading zeros in the invoice
+  number. A changed invoice under a paid identity includes `original_receipt`
+  for reference.
+- `error` includes a JSON reason for a SQLite failure and exits with status 1.
+
+For databases created at the first checkpoint, replay the original file once
+to enable whitespace-tolerant replay for its saved receipt.
 
 ## Evaluation Criteria
 

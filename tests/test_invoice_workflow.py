@@ -1,4 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -9,6 +11,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+INVOICES = ROOT / "data" / "invoices"
 
 
 class InvoiceWorkflowTest(unittest.TestCase):
@@ -18,19 +21,32 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.database = Path(directory.name) / "inventory.db"
 
     def run_invoice(self, number):
+        return self.run_path(INVOICES / f"invoice_{number}.txt")
+
+    def run_path(self, path, db_path=None, exit_code=0):
         run = subprocess.run(
             [
                 sys.executable,
                 "main.py",
-                f"--invoice_path=data/invoices/invoice_{number}.txt",
-                f"--db_path={self.database}",
+                f"--invoice_path={path}",
+                f"--db_path={db_path or self.database}",
             ],
             cwd=ROOT,
             capture_output=True,
             text=True,
-            check=True,
         )
+        self.assertEqual(run.returncode, exit_code, run.stderr)
+        self.assertEqual(run.stderr, "")
         return json.loads(run.stdout)
+
+    def write_invoice(self, text):
+        path = self.database.parent / "variant.txt"
+        path.write_bytes(text.encode("utf-8"))
+        return path
+
+    def payment_count(self):
+        with closing(sqlite3.connect(self.database)) as db:
+            return db.execute("SELECT count(*) FROM payments").fetchone()[0]
 
     def payments_for(self, invoice_id):
         with closing(sqlite3.connect(self.database)) as db:
@@ -69,3 +85,128 @@ class InvoiceWorkflowTest(unittest.TestCase):
         )
         self.assertNotIn("receipt", result)
         self.assertEqual(self.payments_for("INV-1002"), [])
+
+    def test_variants_of_a_paid_identity_cannot_create_another_payment(self):
+        original = self.run_invoice(1001)["receipt"]
+        text = (INVOICES / "invoice_1001.txt").read_text()
+        for before, after in (
+            ("Widgets Inc.", "WIDGETS INC."),
+            ("Widgets Inc.", "Widgets Inc"),
+            ("INV-1001", "INV-01001"),
+        ):
+            with self.subTest(after=after):
+                result = self.run_path(self.write_invoice(text.replace(before, after)))
+                self.assertEqual(result["invoice_id"], "INV-1001")
+                self.assertEqual(result["disposition"], "review")
+                self.assertEqual(result["original_receipt"], original)
+                self.assertNotIn("receipt", result)
+                self.assertEqual(self.payment_count(), 1)
+
+    def test_changed_paid_invoice_reports_original_receipt_separately(self):
+        original = self.run_invoice(1001)["receipt"]
+        text = (INVOICES / "invoice_1001.txt").read_text()
+        revised = text.replace("$250.00", "$350.00").replace("$5,000.00", "$6,000.00")
+
+        result = self.run_path(self.write_invoice(revised))
+
+        self.assertEqual(result["disposition"], "review")
+        self.assertEqual(result["reasons"], [{"code": "changed_paid_invoice"}])
+        self.assertNotIn("receipt", result)
+        self.assertEqual(result["original_receipt"], original)
+        self.assertEqual(self.payments_for("INV-1001"), [(500_000,)])
+
+    def test_whitespace_only_resend_returns_the_original_receipt(self):
+        original = self.run_invoice(1001)["receipt"]
+        text = (INVOICES / "invoice_1001.txt").read_text()
+        text = text.replace("Vendor: Widgets Inc.", "Vendor:   Widgets Inc.")
+        windows_text = "".join(f"{line}   \r\n" for line in text.splitlines())
+
+        result = self.run_path(self.write_invoice(windows_text))
+
+        self.assertEqual(result["disposition"], "paid")
+        self.assertEqual(result["reasons"], [{"code": "existing_receipt"}])
+        self.assertEqual(result["receipt"], original)
+        self.assertEqual(self.payment_count(), 1)
+
+    def test_older_receipt_is_preserved_and_can_be_replayed(self):
+        path = INVOICES / "invoice_1001.txt"
+        original = self.run_path(path)["receipt"]
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute(
+                "UPDATE payments SET content_sha256 = ?",
+                (sha256(path.read_bytes()).hexdigest(),),
+            )
+
+        variant = self.write_invoice(path.read_text().replace("INV-1001", "INV-01001"))
+        self.assertEqual(self.run_path(variant)["original_receipt"], original)
+        self.assertEqual(self.run_path(path)["receipt"], original)
+        reformatted = self.write_invoice(path.read_text().replace("\n", "\r\n"))
+        self.assertEqual(self.run_path(reformatted)["receipt"], original)
+        self.assertEqual(self.payment_count(), 1)
+
+    def test_approval_amount_boundaries(self):
+        for number, amount, disposition in (
+            (2001, "10,000.00", "paid"),
+            (2002, "10,000.01", "review"),
+            (2003, "0.00", "review"),
+        ):
+            with self.subTest(amount=amount):
+                path = self.write_invoice(
+                    "INVOICE\nVendor: Widgets Inc.\n"
+                    f"Invoice Number: INV-{number}\n"
+                    "Date: 2026-01-15\nDue Date: 2026-02-01\n"
+                    f"Items:\nWidgetA qty: 1 unit price: ${amount}\n"
+                    f"Total Amount: ${amount}\nPayment Terms: Net 15\n"
+                )
+                result = self.run_path(path)
+                self.assertEqual(result["disposition"], disposition)
+                if disposition == "review":
+                    self.assertEqual(result["reasons"][0]["code"], "amount_requires_review")
+                    self.assertEqual(self.payments_for(f"INV-{number}"), [])
+                else:
+                    self.assertEqual(self.payments_for(f"INV-{number}"), [(1_000_000,)])
+
+    def test_concurrent_resends_share_one_payment(self):
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            results = list(executor.map(self.run_invoice, [1001] * 8))
+
+        self.assertTrue(all(result["disposition"] == "paid" for result in results))
+        self.assertTrue(all(result["receipt"] == results[0]["receipt"] for result in results))
+        reason_codes = [result["reasons"][0]["code"] for result in results]
+        self.assertCountEqual(reason_codes, ["approved_for_mock_payment"] + ["existing_receipt"] * 7)
+        self.assertEqual(self.payment_count(), 1)
+
+    def test_stock_and_amount_reasons_are_both_reported(self):
+        result = self.run_invoice(1002)
+
+        self.assertEqual(
+            [reason["code"] for reason in result["reasons"]],
+            ["insufficient_stock", "amount_requires_review"],
+        )
+
+    def test_bad_database_path_returns_a_json_error(self):
+        path = self.database.parent / "missing" / "inventory.db"
+        result = self.run_path(INVOICES / "invoice_1001.txt", db_path=path, exit_code=1)
+        self.assert_database_error(result)
+
+    def test_incompatible_inventory_schema_returns_a_json_error(self):
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("CREATE TABLE inventory (item TEXT, stock INTEGER)")
+
+        result = self.run_path(INVOICES / "invoice_1001.txt", exit_code=1)
+        self.assert_database_error(result)
+
+    def test_locked_database_returns_a_json_error(self):
+        with closing(sqlite3.connect(self.database)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            result = self.run_path(INVOICES / "invoice_1001.txt", exit_code=1)
+
+        self.assert_database_error(result)
+        self.assertEqual(self.run_invoice(1001)["disposition"], "paid")
+        self.assertEqual(self.payment_count(), 1)
+
+    def assert_database_error(self, result):
+        self.assertEqual(result["invoice_id"], "INV-1001")
+        self.assertEqual(result["disposition"], "error")
+        self.assertEqual(result["reasons"][0]["code"], "database_error")
+        self.assertNotIn("receipt", result)

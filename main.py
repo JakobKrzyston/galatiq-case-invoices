@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import sqlite3
+from unicodedata import category
 
 
 INVENTORY = (("WidgetA", 15), ("WidgetB", 10), ("GadgetX", 5), ("FakeItem", 0))
@@ -112,6 +113,17 @@ def receipt(payment_id, vendor, amount_cents):
     }
 
 
+def vendor_key(vendor):
+    letters_and_spaces = "".join(
+        char for char in vendor.casefold() if not category(char).startswith("P")
+    )
+    return " ".join(letters_and_spaces.split())
+
+
+def invoice_key(invoice_id):
+    return "INV-" + (invoice_id[4:].lstrip("0") or "0")
+
+
 def process_invoice(invoice_path, db_path):
     result = {"invoice_id": None, "disposition": "review", "reasons": []}
     if invoice_path.suffix.lower() != ".txt":
@@ -124,35 +136,60 @@ def process_invoice(invoice_path, db_path):
         result["reasons"] = [{"code": "unreadable_invoice", "detail": str(error)}]
         return result
 
-    text = "\n".join(line.strip() for line in lines if line.strip())
+    text = "\n".join(" ".join(line.split()) for line in lines if line.strip())
     numbers = re.findall("^" + INVOICE_NUMBER + "$", text, re.MULTILINE)
     vendors = re.findall("^" + VENDOR + "$", text, re.MULTILINE)
     if len(numbers) == 1:
-        result["invoice_id"] = f"INV-{numbers[0]}"
-    if len(numbers) != 1 or len(vendors) != 1:
+        result["invoice_id"] = invoice_key(f"INV-{numbers[0]}")
+    if len(numbers) != 1 or len(vendors) != 1 or not vendor_key(vendors[0]):
         result["reasons"] = [{"code": "ambiguous_or_missing_invoice_identity"}]
         return result
 
     vendor = vendors[0]
     invoice_id = result["invoice_id"]
-    content_sha256 = sha256(contents).hexdigest()
+    try:
+        return settle_invoice(db_path, result, text, contents, vendor)
+    except sqlite3.Error as error:
+        return {
+            "invoice_id": invoice_id,
+            "disposition": "error",
+            "reasons": [{"code": "database_error", "detail": str(error)}],
+        }
+
+
+def settle_invoice(db_path, result, text, contents, vendor):
+    invoice_id = result["invoice_id"]
+    content_sha256 = "text:" + sha256(text.encode("utf-8")).hexdigest()
+    legacy_sha256 = sha256(contents).hexdigest()
     with closing(sqlite3.connect(db_path)) as db, db:
         db.row_factory = sqlite3.Row
+        db.create_function("vendor_key", 1, vendor_key)
+        db.create_function("invoice_key", 1, invoice_key)
         # Serialize the receipt lookup and insert across concurrent invocations.
         db.execute("BEGIN IMMEDIATE")
         initialize_database(db)
         existing = db.execute(
-            """SELECT id, amount_cents, content_sha256 FROM payments
-               WHERE vendor = ? AND invoice_id = ?""",
-            (vendor, invoice_id),
+            """SELECT id, vendor, amount_cents, content_sha256 FROM payments
+               WHERE vendor_key(vendor) = ? AND invoice_key(invoice_id) = ?
+               ORDER BY (content_sha256 IN (?, ?)) DESC, id
+               LIMIT 1""",
+            (vendor_key(vendor), invoice_id, content_sha256, legacy_sha256),
         ).fetchone()
         if existing is not None:
-            result["receipt"] = receipt(existing["id"], vendor, existing["amount_cents"])
-            if existing["content_sha256"] == content_sha256:
+            saved_receipt = receipt(existing["id"], existing["vendor"], existing["amount_cents"])
+            if existing["content_sha256"] in (content_sha256, legacy_sha256):
+                if existing["content_sha256"] == legacy_sha256:
+                    # The original bytes verify an older payment before changing its fingerprint.
+                    db.execute(
+                        "UPDATE payments SET content_sha256 = ? WHERE id = ?",
+                        (content_sha256, existing["id"]),
+                    )
                 result["disposition"] = "paid"
                 result["reasons"] = [{"code": "existing_receipt"}]
+                result["receipt"] = saved_receipt
             else:
                 result["reasons"] = [{"code": "changed_paid_invoice"}]
+                result["original_receipt"] = saved_receipt
             return result
 
         try:
@@ -163,16 +200,14 @@ def process_invoice(invoice_path, db_path):
         result["invoice"] = invoice
 
         result["reasons"] = stock_issues(db, invoice["items"])
-        if result["reasons"]:
-            return result
-
         amount_cents = invoice["amount_cents"]
         if not 0 < amount_cents <= APPROVAL_LIMIT_CENTS:
-            result["reasons"] = [{
+            result["reasons"].append({
                 "code": "amount_requires_review",
                 "amount_cents": amount_cents,
                 "approval_limit_cents": APPROVAL_LIMIT_CENTS,
-            }]
+            })
+        if result["reasons"]:
             return result
 
         # Only an approved, stock-valid invoice with no prior payment reaches this insert.
@@ -192,8 +227,10 @@ def main():
     parser.add_argument("--invoice_path", type=Path, required=True)
     parser.add_argument("--db_path", type=Path, default=Path("inventory.db"))
     args = parser.parse_args()
-    print(json.dumps(process_invoice(args.invoice_path, args.db_path)))
+    result = process_invoice(args.invoice_path, args.db_path)
+    print(json.dumps(result))
+    return int(result["disposition"] == "error")
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
