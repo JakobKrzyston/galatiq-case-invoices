@@ -96,8 +96,8 @@ response = client.chat.completions.create(
 
 ## Running the System
 
-The first local slice uses Python's standard library. It handles the INV-1001
-and INV-1002 text layouts and prints one JSON result per run.
+The default CLI uses Python's standard library and processes the INV-1001 and
+INV-1002 text layouts with deterministic approval. It prints one JSON result per run.
 
 ```bash
 python main.py --invoice_path=data/invoices/invoice_1001.txt --db_path=inventory.db
@@ -124,6 +124,78 @@ and due dates are checked for calendar validity.
 
 For databases created at the first checkpoint, replay the original file once
 to enable whitespace-tolerant replay for its saved receipt.
+
+### Local model demo
+
+Install [Ollama](https://ollama.com/download) and the PDF text reader. Start
+Ollama on its default loopback address with cloud features disabled. In a
+separate shell, pull the model once before running offline.
+
+```bash
+python -m pip install PyMuPDF
+OLLAMA_NO_CLOUD=1 ollama serve
+```
+
+```bash
+ollama pull qwen3:8b
+demo_db="$(mktemp -d)/inventory.db"
+python main.py --invoice_path=data/invoices/invoice_1012.pdf --db_path="$demo_db" --model=qwen3:8b | python -m json.tool
+```
+
+Use a fresh database to see approval run before payment. The demo supports the
+single-page, text-bearing PDF layout used by INV-1012. The model extracts typed
+values with numbered source lines. Code checks the corresponding snippets, all
+item rows and the arithmetic. One identified field can be corrected once.
+Ambiguity or a correction unsupported by the source routes to review.
+
+The approver makes one read-only SQLite inventory call and cites the supplied
+stock and amount findings. A separate critic can flag an unsupported claim or
+missed finding once. A verified objection permits one revision, which code
+checks against all findings and policy. The JSON trace records those steps and
+any correction. Validation failures, insufficient stock, totals above $10,000,
+model failures and unresolved disagreements route to review. The payment
+transaction rechecks inventory and prior receipts.
+
+An identical PDF resend returns the saved receipt even without the model flag.
+Duplicate detection includes an explicit former vendor name on the PDF.
+A changed invoice matching a paid identity goes to review with the original
+receipt. If a rename is present and a different vendor has already been paid
+under the same invoice number, the workflow asks AP to verify vendor identity.
+
+Run the deterministic model tests to exercise both retry limits without Ollama.
+
+```bash
+python -m unittest discover -s tests -p test_model_workflow.py -v
+```
+
+### Grok cloud demo
+
+Ollama remains the default provider when you supply a model. To opt in to Grok,
+export `XAI_API_KEY` in your shell and select `--provider xai`. The default xAI
+model is `grok-4.7`.
+
+Run from the repository root in the shell where you exported the key. PyMuPDF
+is required to read the PDF. The fresh database exercises approval before
+payment, and `tee` saves the full JSON trace.
+
+```bash
+run_dir="$(mktemp -d)"
+python3 main.py --invoice_path=data/invoices/invoice_1012.pdf \
+  --db_path="$run_dir/inventory.db" --provider xai --model grok-4.7 \
+  | tee "$run_dir/trace.json"
+```
+
+The verified live run for INV-1012 extracted the $9,975.00 total from PDF
+line 18 on the first pass. It read the line 13 value `$3,500.O0` as
+`$3,500.00` and needed no correction. Grok requested one read-only
+`inventory_lookup` covering all three SKUs. SQLite returned requested versus
+available quantities of 12/15 for WidgetA, 7/10 for WidgetB, and 4/5 for
+GadgetX. The critic returned `accept` on the first pass, and the workflow
+issued mock receipt `MOCK-000001` for $9,975.00.
+
+This sends invoice text and relevant inventory findings to xAI and incurs API
+usage charges. The Responses API requests set `store: false`. Inventory lookup,
+policy checks and mock payment still execute in local code.
 
 ## Evaluation Criteria
 
