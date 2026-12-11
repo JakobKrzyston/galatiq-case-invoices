@@ -86,6 +86,40 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertNotIn("receipt", result)
         self.assertEqual(self.payments_for("INV-1002"), [])
 
+    def test_inv_1004_json_payment_replay_and_revision_share_one_ledger_row(self):
+        original_path = INVOICES / "invoice_1004.json"
+        first = self.run_path(original_path)
+        replay = self.run_path(original_path)
+        revised = self.run_path(INVOICES / "invoice_1004_revised.json")
+
+        self.assertEqual(first["reasons"], [{"code": "approved_for_mock_payment"}])
+        self.assertEqual(first["receipt"]["amount_cents"], 189_000)
+        self.assertEqual(replay["reasons"], [{"code": "existing_receipt"}])
+        self.assertEqual(replay["receipt"], first["receipt"])
+        self.assertEqual(revised["disposition"], "review")
+        self.assertEqual(revised["reasons"], [{"code": "changed_paid_invoice"}])
+        self.assertEqual(revised["original_receipt"], first["receipt"])
+        self.assertNotIn("receipt", revised)
+        self.assertEqual(self.payments_for("INV-1004"), [(189_000,)])
+
+    def test_json_review_for_ambiguous_or_invalid_payment_fields(self):
+        original = (INVOICES / "invoice_1004.json").read_text()
+        path = self.database.with_suffix(".json")
+        for before, after in (
+            ('"total": 1890.00', '"total": 1890.00, "total": 1891.00'),
+            ('"quantity": 3', '"quantity": true'),
+            ('"tax_rate": 0.08', '"tax_rate": 0.09'),
+            ('"currency": "USD"', '"currency": "EUR"'),
+            ('"total": 1890.00', '"total": 1890.001'),
+        ):
+            with self.subTest(after=after):
+                path.write_text(original.replace(before, after))
+                result = self.run_path(path)
+                self.assertEqual(result["disposition"], "review")
+                self.assertEqual(result["reasons"][0]["code"], "invalid_invoice")
+                self.assertNotIn("receipt", result)
+        self.assertEqual(self.payment_count(), 0)
+
     def test_variants_of_a_paid_identity_cannot_create_another_payment(self):
         original = self.run_invoice(1001)["receipt"]
         text = (INVOICES / "invoice_1001.txt").read_text()
