@@ -96,13 +96,25 @@ response = client.chat.completions.create(
 
 ## Running the System
 
-The system should be executable from the command line:
+The first local slice uses Python's standard library. It handles the INV-1001
+and INV-1002 text layouts and prints one JSON result per run.
 
 ```bash
-python main.py --invoice_path=data/invoices/invoice1.txt
+python main.py --invoice_path=data/invoices/invoice_1001.txt --db_path=inventory.db
+python main.py --invoice_path=data/invoices/invoice_1001.txt --db_path=inventory.db
+python main.py --invoice_path=data/invoices/invoice_1002.txt --db_path=inventory.db
+python -m unittest discover -s tests -v
 ```
 
-Output should include structured logs and results.
+The CLI seeds the SQLite database on first use. `--db_path` defaults to
+`inventory.db`. Reuse the same file to replay an invoice and retrieve its
+receipt. Inventory checks use the combined quantity per item without consuming
+stock. A valid invoice with sufficient stock is eligible for mock payment when
+its USD total is positive and at most $10,000. The result reports `paid` or
+`review`, with reason codes and a receipt when one exists. The receipt amount
+is in cents. Receipt lookup uses the vendor and normalized invoice number.
+Byte-identical resends return the saved receipt, and changes under the same
+paid identity go to review with the original receipt.
 
 ## Evaluation Criteria
 
