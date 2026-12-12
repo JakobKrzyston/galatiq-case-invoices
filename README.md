@@ -7,6 +7,10 @@ PDF layouts. The [project brief](docs/project-brief.md) defines the acceptance
 checks and pilot decisions. The [original case](https://github.com/galatiq-ai/galatiq-case-invoices/tree/2f15015)
 describes the assignment.
 
+[Watch the 68-second captioned demo](https://github.com/user-attachments/assets/17dff593-e307-40ee-94b4-1ce978a3490f)
+for a payment and replay, a stock exception, live PDF extraction and approval,
+and a revised invoice shown alongside its original receipt.
+
 ## Quickstart
 
 From the repository root, use Python 3.12 and a POSIX shell.
