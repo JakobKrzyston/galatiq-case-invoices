@@ -70,14 +70,29 @@ ledger and deterministic application code.
 ```bash
 python main.py --invoice_path=data/invoices/invoice_1004.json --db_path="$record_dir/json.db" | python -m json.tool
 python main.py --invoice_path=data/invoices/invoice_1004.json --db_path="$record_dir/json.db" | python -m json.tool
+jq '{revision, subtotal, tax_amount, total}' data/invoices/invoice_1004_revised.json
 python main.py --invoice_path=data/invoices/invoice_1004_revised.json --db_path="$record_dir/json.db" | python -m json.tool
 sqlite3 "$record_dir/json.db" 'SELECT invoice_id, amount_cents FROM payments ORDER BY id'
 ```
 
 Point to `189000` cents and `MOCK-000001` on the first run, then
-`existing_receipt` with the same receipt on the resend. On the revision,
-point to `changed_paid_invoice` and `original_receipt` for $1,890.
+`existing_receipt` with the same receipt on the resend. In the `jq` output,
+point to R1's $5,940 total ($5,500 subtotal plus $440 in tax). In the next
+output, point to `changed_paid_invoice` and `original_receipt` for $1,890.
 The ledger query shows one line, `INV-1004|189000`.
+
+Open the [R1 fixture](../data/invoices/invoice_1004_revised.json) and point to
+the added GadgetX line and the note about a PO amendment. Explain what AP
+would check before releasing any further payment.
+
+1. Match the five additional GadgetX at $750 each to the approved PO
+   amendment and confirm receiving recorded those five units.
+2. Confirm with the vendor whether R1 replaces the original invoice or calls
+   for a separate adjustment. Reconcile it against the original $1,890
+   payment and check for any credits or adjustments already posted.
+3. Verify the $4,050 difference ($3,750 for goods plus $300 in tax). Treat it
+   as the amount to reconcile and keep the revision on hold until AP has
+   verified the balance and obtained approval.
 
 ## 3:05–4:00 · Payment gate and scope
 

@@ -1,7 +1,8 @@
 # Acme invoice processing
 
-A local Python CLI takes an invoice to a mock payment receipt or a review
-result with reason codes. SQLite holds stock and payment receipts. The offline
+A local Python CLI gives the team that processes invoices a mock payment
+receipt or a review result with reason codes that tell the reviewer what to
+check. SQLite holds stock and payment receipts. The offline
 model demo extracts a messy PDF, checks inventory through a read-only tool, and
 shows the approver and critic outputs in the same JSON result.
 
