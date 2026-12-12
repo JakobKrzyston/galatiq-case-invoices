@@ -1,14 +1,19 @@
 # Acme invoice processing
 
-A local Python CLI gives the team that processes invoices a mock payment
-receipt or a review result with reason codes that tell the reviewer what to
-check. SQLite holds stock and payment receipts. The offline
-model demo extracts a messy PDF, checks inventory through a read-only tool, and
-shows the approver and critic outputs in the same JSON result.
+Run a supplied invoice through intake, SQLite stock validation, approval, and
+mock payment. The CLI prints a receipt or a review result that tells Accounts
+Payable what to check. It supports the supplied TXT, CSV, JSON, and single-page
+PDF layouts. The [project brief](docs/project-brief.md) defines the acceptance
+checks and pilot decisions. The [original case](https://github.com/galatiq-ai/galatiq-case-invoices/tree/2f15015)
+describes the assignment.
+
+[Watch the 68-second captioned demo](https://github.com/user-attachments/assets/17dff593-e307-40ee-94b4-1ce978a3490f)
+for a payment and replay, a stock exception, live PDF extraction and approval,
+and a revised invoice shown alongside its original receipt.
 
 ## Quickstart
 
-From the root of a fresh checkout, use Python 3.12 and a POSIX shell.
+From the repository root, use Python 3.12 and a POSIX shell.
 
 ```bash
 python3.12 -m venv .venv
@@ -17,136 +22,184 @@ python --version
 python -m unittest discover -s tests -v
 ```
 
-The TXT and JSON demos run on the Python standard library, as does the test
-suite. Model-dependent tests use scripted responses or mocked HTTP. The PDF
-workflow tests substitute fixture text for PDF reading.
+The standard library is enough for these tests and the deterministic TXT,
+CSV, and JSON demos. The tests use scripted model replies and mocked HTTP for
+the model workflows. The [live demo](#live-local-model) uses the real PDF
+reader and model.
 
-## Demo
+## Reproduce the acceptance checks
 
-Pay INV-1001, resend it, then check the stock shortage in INV-1002. The CLI
-creates and seeds a new SQLite database on first use. Reuse it for the replay.
+### Clean payment, identical resend, and stock shortage
+
+The CLI creates and seeds SQLite on first use. Keep the same database path
+for the original and resend. In normal use, `--db_path` defaults to
+`inventory.db` in the current directory.
 
 ```bash
 demo_dir="$(mktemp -d)"
-python main.py --invoice_path=data/invoices/invoice_1001.txt --db_path="$demo_dir/inventory.db" | python -m json.tool
-python main.py --invoice_path=data/invoices/invoice_1001.txt --db_path="$demo_dir/inventory.db" | python -m json.tool
-python main.py --invoice_path=data/invoices/invoice_1002.txt --db_path="$demo_dir/inventory.db" | python -m json.tool
+python main.py --invoice_path=data/invoices/invoice_1001.txt --db_path="$demo_dir/text.db" | python -m json.tool
+python main.py --invoice_path=data/invoices/invoice_1001.txt --db_path="$demo_dir/text.db" | python -m json.tool
+python main.py --invoice_path=data/invoices/invoice_1002.txt --db_path="$demo_dir/text.db" | python -m json.tool
 ```
 
-Look for `MOCK-000001` for $5,000 on both INV-1001 runs. The replay shows
-`existing_receipt`. INV-1002 requests 20 GadgetX against 5 available and also
-exceeds the $10,000 limit. The ledger still has one payment.
+INV-1001 produces `MOCK-000001` for $5,000. The resend returns that receipt
+with `existing_receipt`. INV-1002 requests 20 GadgetX against 5 available and
+totals $15,000, so it reports both `insufficient_stock` and
+`amount_requires_review`. The ledger contains one payment.
 
-### JSON replay and revision
-
-Run the original INV-1004, resend it, then submit the $5,940 revision against
-the same ledger.
+### Changed invoice after payment
 
 ```bash
-json_dir="$(mktemp -d)"
-python main.py --invoice_path=data/invoices/invoice_1004.json --db_path="$json_dir/inventory.db" | python -m json.tool
-python main.py --invoice_path=data/invoices/invoice_1004.json --db_path="$json_dir/inventory.db" | python -m json.tool
-python main.py --invoice_path=data/invoices/invoice_1004_revised.json --db_path="$json_dir/inventory.db" | python -m json.tool
+python main.py --invoice_path=data/invoices/invoice_1004.json --db_path="$demo_dir/revisions.db" | python -m json.tool
+python main.py --invoice_path=data/invoices/invoice_1004_revised.json --db_path="$demo_dir/revisions.db" | python -m json.tool
 ```
 
-The original pays $1,890 once, the identical resend returns that receipt, and
-the revision returns `changed_paid_invoice` with the original receipt.
+The original pays $1,890. The revision returns `changed_paid_invoice`,
+`invoice.amount_cents: 594000`, and `original_receipt.amount_cents: 189000`.
+Use the same ledger to retain the original payment history.
+
+### Approval boundary
+
+```bash
+cat > "$demo_dir/boundary.txt" <<'END_INVOICE'
+INVOICE
+Vendor: Widgets Inc.
+Invoice Number: INV-2002
+Date: 2026-01-15
+Due Date: 2026-02-01
+Items:
+WidgetA qty: 1 unit price: $10,000.01
+Total Amount: $10,000.01
+Payment Terms: Net 15
+END_INVOICE
+python main.py --invoice_path="$demo_dir/boundary.txt" --db_path="$demo_dir/boundary.db" | python -m json.tool
+```
+
+`inventory["stock:WidgetA"]` shows `stock_verified` for one requested and 15
+available. The only review reason is `amount_requires_review`. The test suite
+also checks that exactly $10,000 is eligible and that a model proposal
+cannot override the cap.
 
 ### Live local model
 
-Install [Ollama](https://ollama.com/download) with its CLI on your PATH. In a
-separate terminal, start the loopback server with cloud features disabled. If
-Ollama already owns port 11434, configure that instance for local-only use.
+Install [Ollama](https://ollama.com/download) and make its CLI available on
+your PATH. Start the loopback server with cloud features disabled. If a
+server already owns the port, stop it or configure that instance for
+local-only use.
 
 ```bash
 OLLAMA_NO_CLOUD=1 OLLAMA_HOST=127.0.0.1:11434 ollama serve
 ```
 
-From the repo root with the venv active, install the PDF reader and pull the
-model once. After those downloads, the workflow runs offline. Use a fresh
-database to see the model trace before a receipt exists.
+In the terminal with the virtual environment active, install the reader and
+pull the model once. After the downloads, the workflow runs offline. The
+verified `qwen3:8b` model download was about 5.2 GB.
 
 ```bash
 python -m pip install PyMuPDF==1.27.2.3
 ollama pull qwen3:8b
 model_dir="$(mktemp -d)"
-python main.py --invoice_path=data/invoices/invoice_1012.pdf --db_path="$model_dir/inventory.db" --model=qwen3:8b | tee "$model_dir/trace.json" | python -m json.tool
+python main.py --invoice_path=data/invoices/invoice_1012.pdf --db_path="$model_dir/inventory.db" --model=qwen3:8b > "$model_dir/trace.json"
+python -m json.tool "$model_dir/trace.json"
 ```
 
-Look at `trace.extraction.evidence` for source lines 13 and 18, then
-`trace.approval` for the tool result, proposal, and critic. The verified local
-run paid $9,975 after the critic returned `accept`. See the
-[four-minute recording runbook](docs/recording-runbook.md) for the replay and
-revision commands and a saved-trace fallback.
+In the verified run, the model cited line 13 for the line amount normalized from
+`$3,500.O0` and line 18 for the $9,975 total. The approver called the
+read-only inventory tool for all three SKUs, the critic accepted, and the
+application issued a $9,975 receipt. Model uncertainty and failed source
+checks route to review. Use a fresh ledger for each live extraction demo.
+Once a matching receipt exists, a resend uses it without calling the model.
 
-## Workflow
+The [four-minute recording runbook](docs/recording-runbook.md) includes
+commands to isolate the evidence, approval, critique, and receipt. It also
+has a scripted correction fallback.
 
-The CLI parses the supported TXT and JSON layouts directly. For JSON it
-reconciles USD line amounts, subtotal, tax and total before approval. An
-identical JSON file replays by content hash. For the supported
-single-page PDF with a text layer, the model returns typed invoice fields with
-line references. Code checks the values, every item row, and the arithmetic
-against the source. One flagged field can be corrected once. With a model
-enabled, the approver requests one read-only SQLite lookup for every SKU and
-proposes a disposition with finding IDs. A separate critic can flag an
-unsupported claim or missed finding. A verified objection permits one
-revision, which code checks against the complete set of findings. Model errors
-and unresolved disagreements route to review.
+## How it works
 
-Application code authorizes mock payment in [`settle_invoice`](main.py#L304).
-It checks for an existing receipt and, under `BEGIN IMMEDIATE`, rechecks
-identity, aggregated SKU quantities, and the positive USD total up to $10,000
-before inserting a receipt. Stock checks leave inventory quantities intact.
-The CLI emits a structured JSON disposition with reason codes. Review reasons
-go to stdout and the ledger persists payments.
+1. **Intake.** `main.py` routes by file extension. TXT, CSV, and JSON layouts
+   use deterministic parsers and reconcile line and invoice totals.
+   `invoice_csv.py` translates both CSV layouts into the fields validated by
+   `invoice_json.py`. Both supplied CSV layouts use USD amounts. For
+   text-bearing PDFs and the scanned-style TXT, `invoice_pdf.py` checks the
+   model's typed fields, every item row, and the source line references.
+   One field can be corrected once.
+2. **Validation and approval.** `main.py` seeds inventory with 15 WidgetA,
+   10 WidgetB, 5 GadgetX, and 0 FakeItem. It aggregates quantities by SKU.
+   With a model enabled, `invoice_model.py` runs a custom orchestration with
+   an approver and a separate critic. The approver must request every SKU
+   through a read-only SQLite connection and cite its findings. A supported
+   objection permits one revision. Without a model flag, supported
+   deterministic inputs use the application policy directly.
+3. **Settlement.** `settle_invoice` in [main.py](main.py) rechecks identity,
+   stock, and the positive USD total up to $10,000 under a SQLite write
+   transaction before recording a mock receipt. Inference runs outside
+   the write transaction. Inventory quantities remain available for
+   subsequent checks because the prototype models verification and payment,
+   rather than reserving units.
+4. **Replays and review.** The ledger matches normalized vendor and invoice
+   identities. PDF, scanned-style TXT, CSV, and JSON use file-byte hashes,
+   while the other TXT layouts ignore whitespace differences. Changed
+   content under a paid identity returns the saved receipt for reconciliation.
+   The first successfully extracted submission also anchors the hash for an
+   unpaid identity. A later valid revision is held as `changed_unpaid_invoice`.
+   Earlier ledgers can match paid receipts immediately and start tracking
+   unpaid submissions on the next valid extraction.
 
-See the [project brief](docs/project-brief.md) for scope and assumptions and
-the [original case](https://github.com/galatiq-ai/galatiq-case-invoices/tree/2f15015)
-for the assignment.
+The CLI prints one JSON object per invocation. `source` identifies the file,
+`invoice` contains the extracted fields, and `inventory` shows the findings
+when stock is checked. Amounts use integer USD cents. `paid` and `review`
+exit with status 0, while a database error exits with status 1. Use
+`>> results.jsonl` to retain review decisions and evidence. SQLite stores
+receipts and submission fingerprints. The CLI leaves review resolution
+to staff.
 
-## Fixture results
+| Review codes | What to check |
+| --- | --- |
+| `insufficient_stock`, `unknown_item`, `unknown_stock` | Match the SKU and quantity to the purchase order and receiving records. |
+| `invalid_invoice`, `ambiguous_or_missing_invoice_identity` | Verify the original vendor, invoice number, due date, quantities, and totals. Request a corrected document if needed. |
+| `amount_requires_review` | Check the amount and send an otherwise valid invoice over $10,000 to the designated approver. |
+| `changed_paid_invoice`, `changed_unpaid_invoice`, `possible_vendor_rename_duplicate` | Verify vendor identity and compare the submitted document with the first submission and any prior receipt. |
+| `model_failure`, `model_required`, `unresolved_critique` | Check the model trace and cited source. Retry a runtime failure with the same file or use manual review. |
 
-Python 3.12.13. **30 automated tests passed.** The CLI sweep
-attempted all **19 supplied files** without a model, using fresh database
-paths. Additional calls exercised the live model, replays, a changed TXT, and
-a generated approval-boundary invoice. The expected column states the intended
-case behavior or the expected result for the named check.
+## Verification and scope
 
-| Input or scenario | Expected outcome | Observed outcome | Model mode |
-| --- | --- | --- | --- |
-| INV-1001 TXT | Pay $5,000 | `paid` with one mock receipt and one payment row | None |
-| INV-1001 identical resend | Reuse receipt | `existing_receipt` with the same receipt and one row | None |
-| INV-1001 changed TXT ($5,010, same paid identity) | Hold and show the $5,000 receipt | `changed_paid_invoice` with `original_receipt` and one row | None |
-| INV-1002 TXT | Hold for 20 GadgetX requested vs 5 on hand and a $15,000 total | `insufficient_stock` and `amount_requires_review`. Zero new payments in each run | None and live Ollama |
-| INV-1004 JSON, identical resend, and $5,940 revision | Pay $1,890 once, reuse receipt on resend, hold the revision | `paid`, then `existing_receipt`, then `changed_paid_invoice` with the original $1,890 receipt. One payment row on the shared ledger | None |
-| INV-1012 PDF, fresh database | Extract with evidence and pay $9,975 if verified | `paid`. Line 13 normalized `$3,500.O0` and line 18 supported the total. All three SKUs checked, critic accepted, no correction requested | Live Ollama |
-| INV-1012 PDF, no model flag | Require model before first payment and reuse receipt after payment | `model_required` on a fresh database. `existing_receipt` with the same $9,975 receipt after payment | None |
-| Generated INV-2002 TXT, $10,000.01 for one WidgetA | Pass stock and hold for amount | Zero payments. Deterministic CLI reported `amount_requires_review`. Live run also reported `unresolved_critique` after the critic challenged the valid `amount` citation | None and live Ollama |
-| Scripted INV-1012 correction and approval boundary | Accept one source-supported correction. Block unsupported correction and proposed approval over the cap | The supported correction paid and the unsupported correction went to review. Stock-valid $10,000.01 went to review even when the double proposed approval | Scripted model, with fixture text substituted for PDF reading |
-| INV-1003 TXT | Hold suspicious input and identify zero stock if reached | `invalid_invoice` before stock validation | None |
-| INV-1008, 1010, 1011, 1012 TXT | Read identity and line items, then validate | 1008, 1010, 1012: `ambiguous_or_missing_invoice_identity`. 1011: `invalid_invoice`. All stopped before inventory, including the unknown SKUs in 1008 | None |
-| INV-1011 and 1013 PDFs | Extract a clean PDF or hold for stock/amount and other issues | `invalid_invoice` at the PDF layout check, before any model call, even with the model flag | No model call |
-| INV-1005, 1009, 1013, 1016 JSON | Hold for stock or amount, invalid fields, inconsistent amounts, or unknown SKU | 1005: `insufficient_stock` and `amount_requires_review`. 1009: `ambiguous_or_missing_invoice_identity` for the blank vendor. 1013: `invalid_invoice` for unreconciled amounts. 1016: `unknown_item` for WidgetC | None |
-| CSV (1006, 1007, 1015) and XML (1014) | Read fields and validate against policy | `unsupported_format` for all four | None |
+The verification used Python 3.12.13, PyMuPDF 1.27.2.3, and Ollama
+`qwen3:8b`. The supplied fixtures and the key policy cases were checked
+through the CLI. Run the test suite for replay, concurrency, the approval
+boundary, tool-call coverage, and supported and unsupported corrections.
 
-The parser covers the INV-1001 and INV-1002 text layouts, the supplied
-structured USD JSON layout, and the text-bearing PDF layout used by INV-1012.
-General OCR, broader PDF/TXT layouts, and CSV and XML intake remain open. An
-unsupported nonzero tax line in the INV-1001 text layout can produce an
-item-format error and routes to review. The optional Grok adapter requires
-`--provider xai` and `XAI_API_KEY`. This verification used mocked xAI
-responses and confirmed the missing-key error path. The live runs here used
-Ollama. Selecting xAI requires network access and sends invoice data to xAI.
+| Input | Verified result |
+| --- | --- |
+| INV-1001 TXT and identical resend | One $5,000 receipt. The resend returned it. |
+| INV-1002 TXT | 20 GadgetX requested, 5 available. The shortage and $15,000 total each blocked payment. |
+| INV-1004 JSON and its revision | One $1,890 receipt. The $5,940 revision went to review alongside that receipt. |
+| INV-1011 and INV-1012 PDFs | Local model runs paid $3,000 and $9,975 on separate fresh ledgers. |
+| Stock-valid $10,000.01 invoice | Stock verified. Amount held. Zero payments. |
+| INV-1006 and INV-1015 CSV | Paid $2,750 and $6,500. |
+| INV-1007 CSV, INV-1013 JSON and PDF | Held before stock validation because the amounts did not reconcile. |
+| INV-1008 TXT and INV-1016 JSON | Held for unknown SKUs. |
+| INV-1010 and INV-1011 TXT | Paid $7,185 and $3,000. INV-1010 aggregates 12 WidgetA across two rows. |
+| INV-1003 TXT and INV-1009 JSON | Held for invalid invoice fields and missing vendor identity, respectively. |
+| INV-1005 JSON | Held for stock and amount. |
+| INV-1012 TXT and PDF without a model on a fresh ledger | Both reported `model_required`. |
+| INV-1014 XML | Reported `unsupported_format`. XML and image-only OCR are outside the supported layouts. |
 
-## Build sequence
+Fixture checks use fresh ledgers except where the scenario needs history.
+The TXT and PDF representations of the same invoice share a vendor and
+invoice identity. Submitting a different representation after payment
+routes to review with the existing receipt.
 
-| Stage | Delivered | Evidence used to move forward |
-| --- | --- | --- |
-| Deterministic CLI and payment | Parsed two TXT layouts, seeded inventory, and added a replay-safe SQLite mock payment ledger | INV-1001 paid and replayed, INV-1002 held. Claude's first review identified duplicate identity, database error, and missing policy reason issues. The hardened slice covered each with regression tests |
-| Local model and critique | Added source-checked INV-1012 extraction, one inventory tool call, an independent critique, and a bounded revision. Grok was added as an opt-in provider | The live Ollama trace exercised extraction, tool use, approval, and payment. Scripted cases exercised corrections and objections. Claude's final local-model re-review confirmed the vendor rename and no-model PDF replay fixes |
-| Verification and handoff | Added CI on the model integration PR, checked the merged code from a fresh checkout, then added JSON intake for the supplied revision scenario | PR CI passed. The fixture sweep and live trace established the demo scope. The JSON follow-up passed 30 tests and verified the payment, replay, and revision on one ledger |
+The case allows a local model for offline operation. The optional Grok
+adapter uses `--provider xai` and `XAI_API_KEY` and sends invoice data to
+xAI. Automated tests mock that route. Live verification used Ollama.
 
-The brief planned PDF, TXT, CSV, and JSON intake for the first delivery. The
-implementation shipped the receipt and duplicate-payment safeguards first, then
-extended ingestion to one evidenced PDF layout. JSON support followed during
-submission prep and made the supplied INV-1004 revision available for the demo.
+## Build history
+
+The first delivery proved the deterministic payment path with one clean
+invoice and one stock exception, then hardened receipt reuse and concurrent
+settlement. The model integration added sourced messy-document extraction,
+a stock lookup tool, an approver and critic, and bounded correction. The
+submission pass added INV-1004 JSON replay and revision handling. The
+verification pass closed CSV and other supplied text-bearing layout gaps,
+exposed stock and revised amounts in CLI results, and added the hold for
+changes to a validated but unpaid submission.

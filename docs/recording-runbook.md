@@ -78,7 +78,8 @@ sqlite3 "$record_dir/json.db" 'SELECT invoice_id, amount_cents FROM payments ORD
 Point to `189000` cents and `MOCK-000001` on the first run, then
 `existing_receipt` with the same receipt on the resend. In the `jq` output,
 point to R1's $5,940 total ($5,500 subtotal plus $440 in tax). In the next
-output, point to `changed_paid_invoice` and `original_receipt` for $1,890.
+output, point to `changed_paid_invoice`, the revised `invoice.amount_cents` for
+$5,940, and `original_receipt` for $1,890.
 The ledger query shows one line, `INV-1004|189000`.
 
 Open the [R1 fixture](../data/invoices/invoice_1004_revised.json) and point to
@@ -97,17 +98,15 @@ would check before releasing any further payment.
 ## 3:05–4:00 · Payment gate and scope
 
 ```bash
-nl -ba main.py | sed -n '368,391p'
+sed -n '/# Model calls finish/,/payment.lastrowid/p' main.py
 ```
 
-Point to [`settle_invoice` in main.py](../main.py#L368). After approval, line
-374 acquires the SQLite write lock. Line 375 rechecks the identity and receipt,
-lines 377–382 recheck stock and amount, and line 385 inserts the payment row.
-The model calls finish before that lock is taken. This keeps the database
-available during inference and catches a payment or stock change that happened
-while the model was working. A regression test changes stock after the tool
-call and confirms the ledger stays empty.
+Point to `settle_invoice` in [main.py](../main.py). After approval, it
+acquires a SQLite write lock, rechecks identity, stock and amount, and
+inserts the payment row. The model calls finish before this lock is taken.
+A regression test changes stock after the tool call and confirms the
+ledger stays empty.
 
 Close with the current scope. The supported layouts reach either a mock
-receipt or an actionable review. Broader document intake and a persistent
-review history remain open.
+receipt or an actionable review. The review result can be saved as a JSON log.
+Broader document intake and staff review tooling remain outside the demo.

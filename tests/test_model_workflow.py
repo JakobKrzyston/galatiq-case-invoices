@@ -212,6 +212,41 @@ class ModelWorkflowTest(unittest.TestCase):
                     self.assertEqual(result["receipt"]["amount_cents"], 997_500)
                     self.assertEqual(self.payment_count(), 1)
 
+    def test_tabular_pdf_matches_source_and_rejects_an_unreconciled_total(self) -> None:
+        lines = [
+            "INVOICE", "Invoice Number: INV-1011", "Vendor: Summit Manufacturing Co.",
+            "Date: 2026-01-20", "Due Date: 2026-02-20", "Item Qty Unit Price Amount",
+            "WidgetA 6 $250.00 $1,500.00", "WidgetB 3 $500.00 $1,500.00", "Total: $3,000.00",
+        ]
+        fields = {
+            "vendor": {"value": "Summit Manufacturing Co.", "line": 3},
+            "invoice_id": {"value": "INV-1011", "line": 2},
+            "due_date": {"value": "2026-02-20", "line": 5},
+            "subtotal_cents": {"value": 300_000, "line": 9},
+            "tax_cents": {"value": 0, "line": 9},
+            "amount_cents": {"value": 300_000, "line": 9},
+            "items": [
+                {"sku": "WidgetA", "quantity": 6, "unit_price_cents": 25_000, "line_total_cents": 150_000, "line": 7},
+                {"sku": "WidgetB", "quantity": 3, "unit_price_cents": 50_000, "line_total_cents": 150_000, "line": 8},
+            ],
+            "ambiguity": "",
+        }
+        path = INVOICES / "invoice_1011.pdf"
+        model = ScriptedModel(fields, tool_call("WidgetA", "WidgetB"), proposal("WidgetA", "WidgetB"), ACCEPT)
+        with patch("main.read_pdf", return_value=lines):
+            result = process_invoice(path, self.database, model)
+        self.assertEqual(result["receipt"]["amount_cents"], 300_000)
+        self.assertEqual(result["trace"]["extraction"]["evidence"]["amount_cents"], [
+            {"line": 9, "snippet": "Total: $3,000.00"},
+        ])
+
+        unused_model = ScriptedModel()
+        with patch("main.read_pdf", return_value=[*lines[:-1], "Total: $3,001.00"]):
+            result = process_invoice(path, self.database.with_suffix(".invalid.db"), unused_model)
+        self.assertEqual(result["disposition"], "review")
+        self.assertEqual(result["reasons"][0]["code"], "invalid_invoice")
+        self.assertEqual(unused_model.calls, [])
+
 
 class PdfReplayTest(unittest.TestCase):
     """Verify paid PDF identity across replay, vendor rename and concurrent approval."""
