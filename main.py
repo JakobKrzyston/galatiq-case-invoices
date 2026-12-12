@@ -12,6 +12,7 @@ import sqlite3
 from typing import Callable, Optional
 from unicodedata import category
 
+from invoice_json import parse_json_invoice, read_json
 from invoice_model import GrokModel, Model, ModelError, OllamaModel, approval
 from invoice_pdf import extract, read_pdf, source_fields
 
@@ -150,20 +151,23 @@ def process_invoice(invoice_path: Path, db_path: Path, model: Optional[Model] = 
     """Process the file against the SQLite ledger and return its JSON disposition.
 
     Args:
-        invoice_path: Text invoice or supported PDF path.
+        invoice_path: Supported TXT, JSON, or PDF invoice path.
         db_path: SQLite inventory and mock payment ledger.
         model: Optional local chat adapter, required to process an unpaid PDF.
     """
     result = {"invoice_id": None, "disposition": "review", "reasons": []}
     suffix = invoice_path.suffix.lower()
-    if suffix not in (".txt", ".pdf"):
+    if suffix not in (".txt", ".pdf", ".json"):
         result["reasons"] = [{"code": "unsupported_format"}]
         return result
     if model is not None:
         result["trace"] = {"model": model.name}
     try:
         contents = invoice_path.read_bytes()
-        lines = read_pdf(contents) if suffix == ".pdf" else contents.decode("utf-8-sig").splitlines()
+        if suffix == ".pdf":
+            lines = read_pdf(contents)
+        else:
+            text = contents.decode("utf-8-sig")
     except (OSError, ValueError) as error:
         result["reasons"] = [{"code": "unreadable_invoice", "detail": str(error)}]
         return result
@@ -189,8 +193,34 @@ def process_invoice(invoice_path: Path, db_path: Path, model: Optional[Model] = 
             return extract(model, lines, expected, result["trace"].setdefault("extraction", {}))
 
         load_invoice = load_pdf if model is not None else None
+    elif suffix == ".json":
+        try:
+            document = read_json(text)
+        except ValueError as error:
+            result["reasons"] = [{"code": "invalid_invoice", "detail": str(error)}]
+            return result
+        number = document.get("invoice_number")
+        if isinstance(number, str) and re.fullmatch(r"INV-[0-9]+", number):
+            result["invoice_id"] = invoice_key(number)
+        vendor_details = document.get("vendor")
+        vendor = vendor_details.get("name") if isinstance(vendor_details, dict) else None
+        if result["invoice_id"] is None or not isinstance(vendor, str) or not vendor_key(vendor):
+            result["reasons"] = [{"code": "ambiguous_or_missing_invoice_identity"}]
+            return result
+        try:
+            vendor.encode("utf-8")
+        except UnicodeError:
+            result["reasons"] = [{"code": "invalid_invoice", "detail": "Invalid Unicode vendor name."}]
+            return result
+        content_hash = f"json:{raw_hash}"
+        legacy_hash = None
+
+        def load_json() -> dict:
+            return parse_json_invoice(document, vendor)
+
+        load_invoice = load_json
     else:
-        text = "\n".join(" ".join(line.split()) for line in lines if line.strip())
+        text = "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
         numbers = re.findall("^" + INVOICE_NUMBER + "$", text, re.MULTILINE)
         vendors = re.findall("^" + VENDOR + "$", text, re.MULTILINE)
         if len(numbers) == 1:
