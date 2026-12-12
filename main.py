@@ -3,7 +3,7 @@
 import argparse
 from collections import Counter
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -12,15 +12,16 @@ import sqlite3
 from typing import Callable, Optional
 from unicodedata import category
 
+from invoice_csv import csv_document, read_csv
 from invoice_json import parse_json_invoice, read_json
 from invoice_model import GrokModel, Model, ModelError, OllamaModel, approval
-from invoice_pdf import extract, read_pdf, source_fields
+from invoice_pdf import extract, read_pdf, source_fields, validated_invoice
 
 
 INVENTORY = (("WidgetA", 15), ("WidgetB", 10), ("GadgetX", 5), ("FakeItem", 0))
 APPROVAL_LIMIT_CENTS = 1_000_000
 VENDOR = r"(?:Vendor|Vndr): (?P<vendor>[^\n]+)"
-INVOICE_NUMBER = r"(?:Invoice Number:|Inv #:) (?:INV-)?(?P<number>[0-9]+)"
+INVOICE_NUMBER = r"(?:Invoice Number: |Inv #: |Invoice: |INVOICE #)(?:INV-)?(?P<number>[0-9]+)"
 USD = r"\$(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]{2})?"
 TEXT_INVOICE = re.compile(
     rf"INVOI?CE\n{VENDOR}\n{INVOICE_NUMBER}\n"
@@ -35,6 +36,37 @@ LINE_ITEM = re.compile(
     rf"(?P<item>\w+) +qty:? +(?P<quantity>[0-9]+) +"
     rf"(?:unit price: +(?P<unit_price>{USD})|@ +(?P<each>{USD}) +ea)"
 )
+TABLE_INVOICE = re.compile(
+    rf"INVOICE\n{INVOICE_NUMBER}\n{VENDOR}\n"
+    r"Date: [^\n]+\nDue Date: (?P<due_date>[0-9]{4}-[0-9]{2}-[0-9]{2})\n"
+    r"Item Qty Unit Price Amount\n-+\n(?P<items>.+?)\n-+\n"
+    rf"Subtotal: (?P<subtotal>{USD})\nTax \(0%\): \$0\.00\nTotal: (?P<total>{USD})\n"
+    r"Payment Terms: [^\n]+",
+    re.DOTALL,
+)
+TABLE_ITEM = re.compile(rf"(?P<item>\w+) (?P<quantity>[0-9]+) (?P<unit_price>{USD}) (?P<line_amount>{USD})")
+EMAIL_INVOICE = re.compile(
+    rf"From: [^\n]+\nTo: [^\n]+\nSubject: [^\n]+\n"
+    r"Hi,\nPlease find the invoice details below:\n"
+    rf"{VENDOR}\n{INVOICE_NUMBER}\nDate: [^\n]+\n"
+    r"Due: (?P<due_date>[0-9]{4}-[0-9]{2}-[0-9]{2})\nItems Ordered:\n"
+    rf"(?P<items>.+?)\nTotal: (?P<total>{USD})\n"
+    r"Please process at your earliest convenience\.\nBest regards,\nAccounts Receivable\n(?P=vendor)",
+    re.DOTALL,
+)
+EMAIL_ITEM = re.compile(rf"- (?P<item>\w+) x(?P<quantity>[0-9]+) (?P<unit_price>{USD}) each")
+CONSOLIDATED_INVOICE = re.compile(
+    rf"{INVOICE_NUMBER}\nBill To: [^\n]+\n{VENDOR}\n"
+    r"Date: [^\n]+\nDue Date: (?P<due_date>[A-Za-z]+ [0-9]{1,2}, [0-9]{4})\n"
+    r"Description Qty Rate Amount\n-+\n(?P<items>.+?)\n-+\n"
+    rf"Subtotal: (?P<subtotal>{USD})\nSales Tax: (?P<tax>{USD})\n"
+    rf"Shipping: (?P<shipping>{USD})\nTOTAL: (?P<total>{USD})\n"
+    r"Payment Terms: Net [0-9]+\nThank you for your business!",
+    re.DOTALL,
+)
+CONSOLIDATED_ITEM = re.compile(
+    rf"(?P<item>\w+)(?: \(rush order\))? (?P<quantity>[0-9]+) (?P<unit_price>{USD}) (?P<line_amount>{USD})"
+)
 
 
 def cents(amount):
@@ -43,26 +75,44 @@ def cents(amount):
 
 
 def parse_invoice(text):
-    match = TEXT_INVOICE.fullmatch(text)
-    if match is None:
+    layouts = (
+        (TEXT_INVOICE, LINE_ITEM), (TABLE_INVOICE, TABLE_ITEM),
+        (EMAIL_INVOICE, EMAIL_ITEM), (CONSOLIDATED_INVOICE, CONSOLIDATED_ITEM),
+    )
+    for layout, item_pattern in layouts:
+        match = layout.fullmatch(text)
+        if match is not None:
+            break
+    else:
         raise ValueError("Expected a supported text layout with all invoice fields.")
 
-    due_date = date.fromisoformat(match["due_date"]).isoformat()
+    if layout is CONSOLIDATED_INVOICE:
+        due_date = datetime.strptime(match["due_date"], "%B %d, %Y").date().isoformat()
+    else:
+        due_date = date.fromisoformat(match["due_date"]).isoformat()
     quantities = Counter()
     line_total = 0
     for line in match["items"].splitlines():
-        item = LINE_ITEM.fullmatch(line)
+        item = item_pattern.fullmatch(line)
         if item is None:
             raise ValueError("Every item must have a quantity and a USD unit price.")
         quantity = int(item["quantity"])
         if quantity <= 0:
             raise ValueError("Every item quantity must be positive.")
         quantities[item["item"]] += quantity
-        line_total += quantity * cents(item["unit_price"] or item["each"])
+        row_total = quantity * cents(item["unit_price"] or item["each"])
+        if "line_amount" in item.groupdict() and cents(item["line_amount"]) != row_total:
+            raise ValueError("Line amount does not match quantity times unit price.")
+        line_total += row_total
 
     amount_cents = cents(match["total"])
-    if amount_cents != line_total or (
-        match["subtotal"] is not None and cents(match["subtotal"]) != line_total
+    subtotal = match.groupdict().get("subtotal")
+    expected_total = line_total
+    if layout is CONSOLIDATED_INVOICE:
+        # This layout itemizes tax and shipping without stating a tax rate.
+        expected_total += cents(match["tax"]) + cents(match["shipping"])
+    if amount_cents != expected_total or (
+        subtotal is not None and cents(subtotal) != line_total
     ):
         raise ValueError("Invoice amounts do not match the sum of the line items.")
     return {
@@ -94,6 +144,14 @@ def initialize_database(db: sqlite3.Connection) -> None:
     columns = {column[1] for column in db.execute("PRAGMA table_info(payments)")}
     if "former_vendor" not in columns:
         db.execute("ALTER TABLE payments ADD COLUMN former_vendor TEXT")
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS submissions (
+            vendor_key TEXT NOT NULL,
+            invoice_id TEXT NOT NULL,
+            content_sha256 TEXT NOT NULL,
+            PRIMARY KEY (vendor_key, invoice_id)
+        )
+    """)
 
 
 def inventory_findings(db: sqlite3.Connection, items: dict[str, int]) -> dict[str, dict]:
@@ -151,13 +209,13 @@ def process_invoice(invoice_path: Path, db_path: Path, model: Optional[Model] = 
     """Process the file against the SQLite ledger and return its JSON disposition.
 
     Args:
-        invoice_path: Supported TXT, JSON, or PDF invoice path.
+        invoice_path: Supported TXT, CSV, JSON, or PDF invoice path.
         db_path: SQLite inventory and mock payment ledger.
-        model: Optional local chat adapter, required to process an unpaid PDF.
+        model: Optional chat adapter, required for PDFs and scanned-style TXT.
     """
-    result = {"invoice_id": None, "disposition": "review", "reasons": []}
+    result = {"source": str(invoice_path), "invoice_id": None, "disposition": "review", "reasons": []}
     suffix = invoice_path.suffix.lower()
-    if suffix not in (".txt", ".pdf", ".json"):
+    if suffix not in (".txt", ".pdf", ".json", ".csv"):
         result["reasons"] = [{"code": "unsupported_format"}]
         return result
     if model is not None:
@@ -173,8 +231,12 @@ def process_invoice(invoice_path: Path, db_path: Path, model: Optional[Model] = 
         return result
 
     raw_hash = sha256(contents).hexdigest()
+    scanned_text = False
+    if suffix == ".txt":
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        scanned_text = bool(lines and lines[0] == "I N V O I C E")
     former_vendor = None
-    if suffix == ".pdf":
+    if suffix == ".pdf" or scanned_text:
         try:
             expected, former = source_fields(lines)
         except ValueError as error:
@@ -185,25 +247,28 @@ def process_invoice(invoice_path: Path, db_path: Path, model: Optional[Model] = 
         if former is not None:
             former_vendor = former["value"]
             result.setdefault("trace", {})["former_vendor"] = {**former, "snippet": lines[former["line"] - 1]}
-        content_hash = f"pdf:{raw_hash}"
+        content_hash = f"{suffix[1:]}:{raw_hash}"
         legacy_hash = None
 
-        def load_pdf() -> dict:
+        def load_sourced_invoice() -> dict:
             assert model is not None
             return extract(model, lines, expected, result["trace"].setdefault("extraction", {}))
 
-        load_invoice = load_pdf if model is not None else None
-    elif suffix == ".json":
+        load_invoice = load_sourced_invoice if model is not None else None
+    elif suffix in (".json", ".csv"):
         try:
-            document = read_json(text)
+            if suffix == ".json":
+                document = read_json(text)
+                number = document.get("invoice_number")
+                vendor_details = document.get("vendor")
+                vendor = vendor_details.get("name") if isinstance(vendor_details, dict) else None
+            else:
+                number, vendor, rows = read_csv(text)
         except ValueError as error:
             result["reasons"] = [{"code": "invalid_invoice", "detail": str(error)}]
             return result
-        number = document.get("invoice_number")
         if isinstance(number, str) and re.fullmatch(r"INV-[0-9]+", number):
             result["invoice_id"] = invoice_key(number)
-        vendor_details = document.get("vendor")
-        vendor = vendor_details.get("name") if isinstance(vendor_details, dict) else None
         if result["invoice_id"] is None or not isinstance(vendor, str) or not vendor_key(vendor):
             result["reasons"] = [{"code": "ambiguous_or_missing_invoice_identity"}]
             return result
@@ -212,13 +277,14 @@ def process_invoice(invoice_path: Path, db_path: Path, model: Optional[Model] = 
         except UnicodeError:
             result["reasons"] = [{"code": "invalid_invoice", "detail": "Invalid Unicode vendor name."}]
             return result
-        content_hash = f"json:{raw_hash}"
+        content_hash = f"{suffix[1:]}:{raw_hash}"
         legacy_hash = None
 
-        def load_json() -> dict:
-            return parse_json_invoice(document, vendor)
+        def load_structured() -> dict:
+            fields = document if suffix == ".json" else csv_document(vendor, rows)
+            return parse_json_invoice(fields, vendor)
 
-        load_invoice = load_json
+        load_invoice = load_structured
     else:
         text = "\n".join(" ".join(line.split()) for line in text.splitlines() if line.strip())
         numbers = re.findall("^" + INVOICE_NUMBER + "$", text, re.MULTILINE)
@@ -241,14 +307,23 @@ def process_invoice(invoice_path: Path, db_path: Path, model: Optional[Model] = 
         result["reasons"] = [{"code": "ambiguous_or_missing_invoice_identity"}]
         return result
     try:
-        return settle_invoice(
+        result = settle_invoice(
             db_path, result, vendor, former_vendor, content_hash, legacy_hash, model, load_invoice,
         )
     except sqlite3.Error as error:
         result["disposition"] = "error"
         result["reasons"] = [{"code": "database_error", "detail": str(error)}]
         result.pop("receipt", None)
-        return result
+    if "original_receipt" in result and "invoice" not in result:
+        # Show changed fields without running approval or holding the ledger lock.
+        try:
+            if suffix == ".pdf" or scanned_text:
+                result["invoice"] = validated_invoice(expected)
+            elif load_invoice is not None:
+                result["invoice"] = load_invoice()
+        except ValueError as error:
+            result["reasons"].append({"code": "invalid_invoice", "detail": str(error)})
+    return result
 
 
 def check_existing(
@@ -343,8 +418,26 @@ def settle_invoice(
             result["reasons"] = [{"code": "invalid_invoice", "detail": str(error)}]
             return result
         with db:
-            db.execute("BEGIN")
+            db.execute("BEGIN IMMEDIATE")
+            if check_existing(db, result, vendor, former_vendor, content_hash, legacy_hash):
+                return result
+            identity = (vendor_key(vendor), result["invoice_id"])
+            db.execute(
+                """INSERT INTO submissions (vendor_key, invoice_id, content_sha256) VALUES (?, ?, ?)
+                   ON CONFLICT(vendor_key, invoice_id) DO NOTHING""",
+                (*identity, content_hash),
+            )
+            original = db.execute(
+                "SELECT content_sha256 FROM submissions WHERE vendor_key = ? AND invoice_id = ?", identity,
+            ).fetchone()
+            if original["content_sha256"] != content_hash:
+                result["reasons"] = [{
+                    "code": "changed_unpaid_invoice",
+                    "detail": "Compare the revised invoice with the first validated submission.",
+                }]
+                return result
             inventory = inventory_findings(db, invoice["items"])
+        result["inventory"] = inventory
         result["reasons"] = policy_issues(invoice, inventory)
         if model is not None:
             trace = result["trace"]["approval"] = {"inventory_findings": inventory}
@@ -375,6 +468,7 @@ def settle_invoice(
             if check_existing(db, result, vendor, former_vendor, content_hash, legacy_hash):
                 return result
             final_inventory = inventory_findings(db, invoice["items"])
+            result["inventory"] = final_inventory
             result["reasons"] = policy_issues(invoice, final_inventory)
             if model is not None and final_inventory != inventory:
                 result["reasons"].append({"code": "inventory_changed_during_approval"})

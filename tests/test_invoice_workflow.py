@@ -99,8 +99,54 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertEqual(revised["disposition"], "review")
         self.assertEqual(revised["reasons"], [{"code": "changed_paid_invoice"}])
         self.assertEqual(revised["original_receipt"], first["receipt"])
+        self.assertEqual(revised["invoice"]["amount_cents"], 594_000)
+        self.assertEqual(revised["invoice"]["items"]["GadgetX"], 5)
         self.assertNotIn("receipt", revised)
         self.assertEqual(self.payments_for("INV-1004"), [(189_000,)])
+
+    def test_both_csv_layouts_validate_and_replay(self):
+        for number, amount in ((1006, 275_000), (1015, 650_000)):
+            with self.subTest(number=number):
+                path = INVOICES / f"invoice_{number}.csv"
+                first = self.run_path(path)
+                self.assertEqual(first["receipt"]["amount_cents"], amount)
+                self.assertTrue(all(item["code"] == "stock_verified" for item in first["inventory"].values()))
+                replay = self.run_path(path)
+                self.assertEqual(replay["reasons"], [{"code": "existing_receipt"}])
+                self.assertEqual(replay["receipt"], first["receipt"])
+        self.assertEqual(self.payment_count(), 2)
+
+    def test_csv_rejects_inconsistent_totals_and_mixed_headers(self):
+        stock_csv = (INVOICES / "invoice_1007.csv").read_text()
+        path = self.database.with_suffix(".csv")
+        for text in (
+            stock_csv,
+            (INVOICES / "invoice_1015.csv").read_text().replace("Reliable Components Inc.", "Other Vendor", 1),
+        ):
+            with self.subTest(text=text.splitlines()[1]):
+                path.write_text(text)
+                result = self.run_path(path)
+                self.assertEqual(result["disposition"], "review")
+                self.assertEqual(result["reasons"][0]["code"], "invalid_invoice")
+        path.write_text(stock_csv.replace("15525.00", "15635.00"))
+        result = self.run_path(path)
+        self.assertEqual(
+            [reason["code"] for reason in result["reasons"]],
+            ["insufficient_stock", "insufficient_stock", "amount_requires_review"],
+        )
+        self.assertEqual(self.payment_count(), 0)
+
+    def test_additional_text_layouts_validate_inventory(self):
+        unknown = self.run_invoice(1008)
+        self.assertEqual(unknown["disposition"], "review")
+        self.assertEqual(
+            {(reason["code"], reason["item"]) for reason in unknown["reasons"]},
+            {("unknown_item", "SuperGizmo"), ("unknown_item", "MegaSprocket")},
+        )
+        self.assertEqual(self.run_invoice(1011)["receipt"]["amount_cents"], 300_000)
+        consolidated = self.run_invoice(1010)
+        self.assertEqual(consolidated["receipt"]["amount_cents"], 718_500)
+        self.assertEqual(consolidated["inventory"]["stock:WidgetA"]["requested"], 12)
 
     def test_json_review_for_ambiguous_or_invalid_payment_fields(self):
         original = (INVOICES / "invoice_1004.json").read_text()
@@ -148,6 +194,17 @@ class InvoiceWorkflowTest(unittest.TestCase):
         self.assertNotIn("receipt", result)
         self.assertEqual(result["original_receipt"], original)
         self.assertEqual(self.payments_for("INV-1001"), [(500_000,)])
+
+    def test_changed_unpaid_invoice_stays_on_hold_after_a_stock_shortage(self):
+        first = self.run_invoice(1002)
+        self.assertEqual(first["reasons"][0]["code"], "insufficient_stock")
+        text = (INVOICES / "invoice_1002.txt").read_text()
+        revision = text.replace("qty 20", "qty 2").replace("$15,000.00", "$1,500.00")
+        result = self.run_path(self.write_invoice(revision))
+        self.assertEqual(result["disposition"], "review")
+        self.assertEqual(result["reasons"][0]["code"], "changed_unpaid_invoice")
+        self.assertEqual(result["invoice"]["amount_cents"], 150_000)
+        self.assertEqual(self.payment_count(), 0)
 
     def test_whitespace_only_resend_returns_the_original_receipt(self):
         original = self.run_invoice(1001)["receipt"]
@@ -197,6 +254,7 @@ class InvoiceWorkflowTest(unittest.TestCase):
                 if disposition == "review":
                     self.assertEqual(result["reasons"][0]["code"], "amount_requires_review")
                     self.assertEqual(self.payments_for(f"INV-{number}"), [])
+                    self.assertEqual(result["inventory"]["stock:WidgetA"]["code"], "stock_verified")
                 else:
                     self.assertEqual(self.payments_for(f"INV-{number}"), [(1_000_000,)])
 
