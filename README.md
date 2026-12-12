@@ -78,8 +78,6 @@ run paid $9,975 after the critic returned `accept`. See the
 [four-minute recording runbook](docs/recording-runbook.md) for the replay and
 revision commands and a saved-trace fallback.
 
-<!-- Add the recording link here after recording. -->
-
 ## Workflow
 
 The CLI parses the supported TXT and JSON layouts directly. For JSON it

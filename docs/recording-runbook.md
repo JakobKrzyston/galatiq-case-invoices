@@ -96,7 +96,3 @@ call and confirms the ledger stays empty.
 Close with the current scope. The supported layouts reach either a mock
 receipt or an actionable review. Broader document intake and a persistent
 review history remain open.
-
-After recording, replace the HTML comment below the live model demo in
-[README.md](../README.md#live-local-model) with a Markdown link labeled
-**Four-minute demo video**.
